@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WxDash | WxPi</title>
+<style>
+:root{color-scheme:dark;--bg:#171c24;--panel:#222a35;--line:#3b4654;--muted:#b2bdc9;--text:#edf2f5;--accent:#b41f24}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1450px;margin:auto;padding:24px}
+header{border-bottom:3px solid var(--accent);padding-bottom:16px;display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap}
+h1{font-size:34px;margin:0;letter-spacing:-1px} h2{font-size:20px;margin:26px 0 10px}
+small,.muted{color:var(--muted)}
+#status{margin-top:8px} #status.bad{color:#ffb2a7}
+.controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+select,a.download{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:9px 13px}
+a.download{text-decoration:none}
+a.download:hover,select:hover{border-color:#d9e3ee}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px}
+.card,.chart{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;min-width:0}
+.card strong{display:block;font-size:25px;line-height:1.25;margin-top:7px;font-variant-numeric:tabular-nums}
+.card span{font-size:13px;color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:12px}
+.chart h3{font-size:15px;font-weight:650;margin:0 0 6px}
+canvas{width:100%;height:210px;display:block}
+footer{margin-top:24px;color:var(--muted);border-top:1px solid var(--line);padding-top:14px;font-size:13px}
+@media(max-width:640px){main{padding:14px}h1{font-size:28px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<main>
+<header><div><h1>WxDash</h1><div id="station" class="muted">WxPi environmental station</div></div>
+<div class="controls"><label for="window">History</label><select id="window">
+<option value="1">1 hour</option><option value="2">2 hours</option><option value="3">3 hours</option>
+<option value="6" selected>6 hours</option><option value="24">24 hours</option><option value="168">7 days</option></select>
+<a class="download" id="download" href="/archive.csv" download="wxpi_archive.csv">Download archive CSV</a></div></header>
+<div id="status" role="status" class="muted">Connecting to station…</div>
+<h2>Current observations</h2><div id="current" class="cards"></div>
+<h2>Pressure tendencies</h2><div id="tendencies" class="cards"></div>
+<p id="resolution" class="muted"></p>
+<div id="sections"></div>
+<footer>
+<p id="baseline">Gas baseline: waiting for data.</p>
+<p>Station pressure is not sea-level pressure. Gas resistance and the experimental relative score are not pollutant concentrations, a regulatory AQI or a safety alarm. The Pico die temperature is an approximate hardware measurement, not room temperature.</p>
+<p>Live data is kept in RAM. Daily UTC archive files contain five-minute averages, minima, maxima and valid sample counts.</p>
+</footer>
+</main>
+<script>
+"use strict";
+const fields=["temp_c","humidity","pressure_hpa","gas_kohm","die_temp_c"];
+const sections=[
+["Atmospheric conditions",[
+["temp_f","Temperature","°F","#ff9b70",1],["humidity","Relative humidity","%","#75bdf5",1],["pressure_hpa","Station pressure","hPa","#8cda9c",2]]],
+["Atmospheric moisture",[
+["dewpoint_f","Dewpoint","°F","#75bdf5",1],["wetbulb_f","Wet-bulb temperature","°F","#61d2cf",1],
+["absolute_humidity","Absolute humidity","g/m³","#75bdf5",2],["mixing_ratio","Mixing ratio","g/kg","#b0aaff",2],
+["specific_humidity","Specific humidity","g/kg","#b0aaff",2],["vapor_pressure","Vapor pressure","hPa","#61d2cf",2],["vpd","Vapor pressure deficit","kPa","#ffc47a",2]]],
+["Atmospheric properties",[["air_density","Air density","kg/m³","#8cda9c",3]]],
+["Gas sensor",[
+["gas_kohm","Gas resistance","kΩ","#d6a6f5",1],["air_quality","Experimental relative score","/100","#b4d996",1]]],
+["Hardware",[["die_temp_f","Pico die temperature (approx.)","°F","#ff9b70",1]]]];
+const metrics=sections.flatMap(s=>s[1]), $=id=>document.getElementById(id);
+const known=x=>Number.isFinite(x), number=s=>s===undefined||s.trim()===""?NaN:Number(s);
+function parseCsv(text){
+  const lines=text.trim().split(/\r?\n/), heads=lines.shift()?.split(",")||[];
+  return lines.filter(l=>l.trim()).map(l=>l.split(",")).filter(a=>a.length===heads.length)
+    .map(a=>Object.fromEntries(heads.map((h,i)=>[h,number(a[i])])));
+}
+function saturation(t){return 6.112*Math.exp(17.67*t/(t+243.5))}
+function derive(row,baseline){
+  const t=row.temp_c,h=row.humidity,p=row.pressure_hpa;
+  let r={...row,temp_f:t*1.8+32,die_temp_f:row.die_temp_c*1.8+32,air_quality:NaN};
+  if(!known(t)||!known(h)||!known(p)||h<=0||h>100||p<=0) return r;
+  const es=saturation(t),e=es*h/100,g=Math.log(e/6.112),td=243.5*g/(17.67-g),tk=t+273.15;
+  const w=0.622*e/(p-e);
+  let low=td,high=t;
+  for(let i=0;i<25;i++){
+    const tw=(low+high)/2, q=saturation(tw)-0.00066*(1+0.00115*tw)*p*(t-tw);
+    if(q<e)low=tw;else high=tw;
+  }
+  Object.assign(r,{dewpoint_f:td*1.8+32,wetbulb_f:(low+high)/2*1.8+32,
+    absolute_humidity:216.7*e/tk,mixing_ratio:1000*w,specific_humidity:1000*w/(1+w),
+    vapor_pressure:e,vpd:(es-e)/10,air_density:(p-e)*100/(287.05*tk)+e*100/(461.5*tk)});
+  if(known(baseline)&&baseline>0&&known(row.gas_kohm)&&row.gas_kohm>0)
+    r.air_quality=75*Math.min(1,row.gas_kohm/baseline)+25*(h>40?(100-h)/60:h/40);
+  return r;
+}
+function getBaseline(archive,now,sampleSeconds){
+  const minValid=Math.ceil(0.75*300/sampleSeconds);
+  const gas=archive.filter(r=>r.unix_utc*1000>=now-7*86400000&&r.unix_utc*1000<=now&&r.gas_kohm_count>=minValid)
+    .map(r=>r.gas_kohm_avg).filter(v=>known(v)&&v>0).sort((a,b)=>a-b);
+  return gas.length>=288?gas[Math.ceil(.95*gas.length)-1]:NaN;
+}
+function tendency(rows,latest,hours){
+  if(!latest)return NaN;
+  const target=latest.ts-hours*3600000;
+  let closest=null,diff=Infinity;
+  for(const row of rows){let d=Math.abs(row.ts-target);if(d<diff){closest=row;diff=d}}
+  return closest&&diff<=Math.max(30000,2*(statusData.sample_seconds||15)*1000)?latest.pressure_hpa-closest.pressure_hpa:NaN;
+}
+let live=[],arch=[],statusData={},lastArchive=0,busy=false,shown=[],anchor=Date.now();
+const demo=location.protocol==="file:"||new URLSearchParams(location.search).get("demo")==="1";
+function demoData(){
+  const now=Date.now();
+  statusData={station:"Example WxPi · simulated data",sample_seconds:15,clock_synced:true,archive_days:7,last_sample_age_s:0};
+  const make=(ts)=>{let h=(ts-now)/3600000;return {ts,temp_c:21.5+1.1*Math.sin(h*1.4)+.07*Math.cos(h*31),humidity:44+2.4*Math.cos(h*.9),pressure_hpa:1019+h*.19+.08*Math.sin(h*2),gas_kohm:650+39*Math.sin(h*.8)-170*Math.exp(-Math.pow((h+2.2)/.22,2)),die_temp_c:33+1.1*Math.sin(h*3)}};
+  live=Array.from({length:1441},(_,i)=>make(now-(1440-i)*15000));
+  arch=Array.from({length:2016},(_,i)=>{const ts=Math.floor(now/300000)*300000-(2016-i)*300000,r=make(ts),a={unix_utc:ts/1000,sample_count:20};for(const f of fields){a[f+"_avg"]=r[f];a[f+"_count"]=20}return a});
+}
+function card(label,value,unit,digits){
+  const d=document.createElement("div");d.className="card";
+  const name=document.createElement("span");name.textContent=label;
+  const strong=document.createElement("strong");strong.textContent=known(value)?value.toFixed(digits)+" "+unit:"—";
+  d.append(name,strong);return d;
+}
+for(const [section,charts] of sections){
+  let h=document.createElement("h2");h.textContent=section;$("sections").append(h);
+  let grid=document.createElement("div");grid.className="grid";$("sections").append(grid);
+  for(const [key,title,unit] of charts){
+    let panel=document.createElement("div");panel.className="chart";
+    let h3=document.createElement("h3");h3.textContent=title+" ("+unit+")";
+    let canvas=document.createElement("canvas");canvas.id="plot-"+key;canvas.setAttribute("role","img");canvas.setAttribute("aria-label",title+" history");
+    panel.append(h3,canvas);grid.append(panel);
+  }
+}
+function plot(canvas,rows,key,color,digits,hours){
+  const dpr=Math.min(2,window.devicePixelRatio||1),w=canvas.clientWidth||320,h=210;
+  canvas.width=w*dpr;canvas.height=h*dpr;
+  const c=canvas.getContext("2d");c.scale(dpr,dpr);
+  const left=58,right=w-10,top=12,bottom=h-30;
+  if(right<=left)return;
+  let values=rows.map(r=>r[key]).filter(known);
+  if(!values.length){c.fillStyle="#b2bdc9";c.font="13px system-ui";c.textAlign="center";c.fillText(key==="air_quality"?"Establishing gas baseline":"Waiting for observations",w/2,h/2);return}
+  let min=Math.min(...values),max=Math.max(...values);
+  if(key==="air_quality"){min=0;max=100}else{const pad=Math.max((max-min)*.10,10**(-digits)*2);min-=pad;max+=pad}
+  const finish=anchor,start=finish-hours*3600000;
+  const x=ts=>left+(ts-start)/(finish-start)*(right-left),y=v=>bottom-(v-min)/(max-min)*(bottom-top);
+  c.font="11px system-ui";c.lineWidth=1;c.textAlign="right";c.fillStyle="#b2bdc9";
+  for(let i=0;i<=4;i++){let yy=top+(bottom-top)*i/4,val=max-(max-min)*i/4;c.strokeStyle="#3b4654";c.beginPath();c.moveTo(left,yy);c.lineTo(right,yy);c.stroke();c.fillText(val.toFixed(digits),left-6,yy+4)}
+  c.textAlign="center";const label=ms=>new Date(ms).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
+  for(let i=0;i<=3;i++){const xx=left+(right-left)*i/3,ts=start+(finish-start)*i/3;c.fillText(hours>24?new Date(ts).toLocaleDateString([], {month:"short",day:"numeric"}):label(ts),i===0?xx+5:i===3?xx-12:xx,bottom+17)}
+  c.save();c.beginPath();c.rect(left,top,right-left,bottom-top);c.clip();
+  c.strokeStyle=color;c.fillStyle=color;c.lineWidth=1.8;c.beginPath();
+  let prev=null,points=0;
+  for(const r of rows){if(!known(r[key])){prev=null;continue}const xx=x(r.ts),yy=y(r[key]);
+    const gap=hours>6?10*60*1000:Math.max(45000,3*(statusData.sample_seconds||15)*1000);
+    if(prev===null||r.ts-prev>gap){c.moveTo(xx,yy);c.fillRect(xx-1,yy-1,2,2)}else c.lineTo(xx,yy);prev=r.ts;points++}
+  c.stroke();c.restore();
+}
+function render(){
+  let hours=Number($("window").value),latest=live.at(-1),baseline=getBaseline(arch,Date.now(),statusData.sample_seconds||15);
+  anchor=latest?latest.ts:Date.now();
+  $("current").replaceChildren(...metrics.map(([key,title,unit,color,digits])=>card(title,latest?derive(latest,baseline)[key]:NaN,unit,digits)));
+  $("tendencies").replaceChildren(...[1,3,6].map(h=>card(h+"-hour change",tendency(live,latest,h),"hPa",2)));
+  let combined=live;
+  if(hours>6&&arch.length){
+    const old=arch.map(a=>{let r={ts:a.unix_utc*1000};for(const f of fields)r[f]=a[f+"_avg"];return r}).filter(r=>r.ts<=anchor).sort((a,b)=>a.ts-b.ts);
+    const through=old.length?old.at(-1).ts+300000:-Infinity;
+    combined=[...old,...live.filter(r=>r.ts>=through)];
+  }
+  shown=combined.filter(r=>r.ts>=anchor-hours*3600000&&r.ts<=anchor).map(r=>derive(r,baseline));
+  $("resolution").textContent=hours<=6?"Live readings · approximately "+(statusData.sample_seconds||15)+" seconds apart":arch.length?"Five-minute archived means + unfinished live interval":"No archive yet; showing available live data";
+  $("baseline").textContent=known(baseline)?"Experimental reference: "+baseline.toFixed(2)+" kΩ (95th percentile of recent qualifying archive means).":"Gas reference: waiting for at least 288 qualifying five-minute intervals (about 24 hours of data).";
+  for(const [key,title,unit,color,digits] of metrics)plot($("plot-"+key),shown,key,color,digits,hours);
+}
+async function refresh(){
+  if(busy)return;busy=true;
+  try{
+    if(demo){
+      demoData();$("download").hidden=true;
+    }else{
+      const sr=await fetch("/api/status",{cache:"no-store"});if(!sr.ok)throw Error("Station status unavailable");statusData=await sr.json();
+      const lr=await fetch("/api/live.csv",{cache:"no-store"});if(!lr.ok)throw Error("Live readings unavailable");
+      const csv=await lr.text(),received=Date.now();
+      live=parseCsv(csv).filter(r=>known(r.age_s)).map(r=>({...r,ts:received-r.age_s*1000})).sort((a,b)=>a.ts-b.ts);
+      if(!lastArchive||Date.now()-lastArchive>=300000){
+        try{const ar=await fetch("/archive.csv",{cache:"no-store"});if(!ar.ok)throw Error();arch=parseCsv(await ar.text()).filter(r=>known(r.unix_utc));lastArchive=Date.now()}catch(e){lastArchive=0}
+      }
+    }
+    $("station").textContent=statusData.station||"WxPi";
+    let latest=live.at(-1),stale=Number(statusData.last_sample_age_s)>2*(statusData.sample_seconds||15);
+    $("status").className=stale||statusData.error?"bad":"muted";
+    $("status").textContent=demo?"DEMO • Simulated observations":(latest?"Latest reading: "+new Date(latest.ts).toLocaleString():"Waiting for sensor")+(stale?" · stale reading":"")+(statusData.clock_synced?" · UTC archive active":" · clock not synced; live only")+(statusData.error?" · "+statusData.error:"");
+    render();
+  }catch(e){$("status").className="bad";$("status").textContent="Connection lost or incomplete response; showing last received readings. Retrying…"}
+  finally{busy=false}
+}
+$("window").addEventListener("change",render);
+window.addEventListener("resize",()=>{clearTimeout(window._wxResize);window._wxResize=setTimeout(render,150)});
+refresh();setInterval(refresh,15000);
+</script>
+</body>
+</html>
